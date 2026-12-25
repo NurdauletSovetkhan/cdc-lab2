@@ -1,10 +1,9 @@
-"""One node: causal chat, replicated key-value store and Chandy-Lamport snapshots."""
+"""One node: causal chat and replicated key-value store."""
 import http.client
 import json
 import os
 import threading
 import time
-import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import unquote
 
@@ -137,38 +136,7 @@ def on_kv(peer, message):
     add_version(message["key"], message["version"])
 
 
-# ---------------------------------------------------------------- Part 6: bank and snapshot
-balance = 1000
-snapshots = {}                                  # id -> {"balance", "in_flight", "open": peers whose marker is missing}
-
-
-def transfer(to, amount):
-    global balance
-    balance -= amount
-    send(to, {"type": "money", "amount": amount})
-
-
-def on_money(peer, message):
-    global balance
-    balance += message["amount"]
-    for s in snapshots.values():
-        if peer in s["open"]:                   # sent before the peer's snapshot, received after ours
-            s["in_flight"][peer].append(message["amount"])
-
-
-def start_snapshot(sid):
-    """Record the own balance and send markers. Both under one lock, so no transfer gets in between."""
-    snapshots[sid] = {"balance": balance, "in_flight": {p: [] for p in PEERS}, "open": set(PEERS)}
-    broadcast({"type": "marker", "id": sid})
-
-
-def on_marker(peer, message):
-    if message["id"] not in snapshots:
-        start_snapshot(message["id"])
-    snapshots[message["id"]]["open"].discard(peer)          # this channel is recorded completely
-
-
-HANDLERS = {"chat": on_chat, "kv": on_kv, "money": on_money, "marker": on_marker}
+HANDLERS = {"chat": on_chat, "kv": on_kv}
 
 
 # ---------------------------------------------------------------- HTTP
@@ -195,12 +163,6 @@ class Handler(BaseHTTPRequestHandler):
                 answer = {"messages": list(log)}
             elif self.path.startswith("/kv/"):
                 answer = {"versions": list(store.get(unquote(self.path[4:]), []))}
-            elif self.path == "/balance":
-                answer = {"balance": balance}
-            elif self.path.startswith("/snapshot/") and self.path[10:] in snapshots:
-                s = snapshots[self.path[10:]]
-                answer = {"done": not s["open"], "balance": s["balance"],
-                          "in_flight": {p: list(x) for p, x in s["in_flight"].items()}}
             else:
                 status, answer = 404, {"error": "not found"}
         self.reply(status, answer)
@@ -213,16 +175,6 @@ class Handler(BaseHTTPRequestHandler):
                 receive(body["from"], body["messages"])
             elif self.path == "/say":
                 say(body["text"])
-            elif self.path == "/transfer":
-                if body["to"] not in PEERS or body["amount"] <= 0:
-                    status, answer = 400, {"error": "unknown node or bad amount"}
-                elif body["amount"] > balance:
-                    status, answer = 409, {"error": "not enough money"}
-                else:
-                    transfer(body["to"], body["amount"])
-            elif self.path == "/snapshot":
-                answer = {"id": uuid.uuid4().hex}
-                start_snapshot(answer["id"])
             else:
                 status, answer = 404, {"error": "not found"}
         self.reply(status, answer)
