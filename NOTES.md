@@ -8,7 +8,9 @@ Replace `<sha>` with the full SHA of the last commit:
 
 ```bash
 IMAGE=ghcr.io/nurdauletsovetkhan/cdc-lab2:<sha> docker compose up -d
+sleep 3      # wait until the servers are ready
 curl -X POST localhost:8001/say -d '{"text": "hi"}'
+sleep 1      # wait until the message reaches node-c
 curl localhost:8003/log
 docker compose down
 ```
