@@ -4,6 +4,7 @@ import json
 import os
 import threading
 import time
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import unquote
 
@@ -112,7 +113,6 @@ def on_chat(peer, message):
 store = {}                                      # key -> list of concurrent versions {"value", "vc"}
 used = {}                                       # key -> last own counter used for this key
 
-
 def covers(x, y):
     """Clock x is equal to y or after it."""
     return all(x.get(n, 0) >= count for n, count in y.items())
@@ -135,9 +135,46 @@ def put(key, value, context):
 def on_kv(peer, message):
     add_version(message["key"], message["version"])
 
+# --------------------------------------------------------------- Part 6: bank and snapshot
+balance = 1000
 
-HANDLERS = {"chat": on_chat, "kv": on_kv}
+def transfer(to, amount):
+    global balance
+    if to not in PEERS:
+        return "unknown node"
+    if type(amount) != int or amount <= 0:
+        return "bad amount"
+    if balance - amount < 0:
+        return "not enough money"
+    balance -= amount
+    send(to, {"type": "money","amount": amount})
 
+def on_money(peer, message):
+    global balance
+    balance += message["amount"]
+    for s in snapshots.values():                # every snapshot we know
+        if peer in s["recording"]:               # still listening to this channel?
+            s["in_flight"][peer].append(message["amount"])     # remember this money
+
+snapshots = {}                                  # snapshot id -> what this node recorded
+
+def start_snapshot(sid):
+    """Record our balance and tell every peer. Call with the lock held."""
+    snapshots[sid] = {
+        "balance": balance,                         # our balance right now
+        "in_flight": {p: [] for p in PEERS},    # money caught in each channel
+        "recording": set(PEERS),                # channels we still listen to
+    }
+    broadcast({"type": "marker", "id": sid})         # the marker
+
+def on_marker(peer, message):
+    """A peer has recorded its state: its channel is finished for this snapshot."""
+    sid = message["id"]
+    if sid not in snapshots:                                     # first time we hear about this snapshot
+        start_snapshot(sid)
+    snapshots[sid]["recording"].discard(peer)    # stop listening to this channel
+
+HANDLERS = {"chat": on_chat, "kv": on_kv, "money": on_money, "marker": on_marker}
 
 # ---------------------------------------------------------------- HTTP
 class Handler(BaseHTTPRequestHandler):
@@ -163,6 +200,16 @@ class Handler(BaseHTTPRequestHandler):
                 answer = {"messages": list(log)}
             elif self.path.startswith("/kv/"):
                 answer = {"versions": list(store.get(unquote(self.path[4:]), []))}
+            elif self.path == "/balance":
+                answer = {"balance": balance}
+            elif self.path.startswith("/snapshot/"):
+                s = snapshots.get(self.path[len("/snapshot/"):])    # the id is the rest of the path
+                if s is None:
+                    status, answer = 404, {"error": "unknown snapshot"}
+                else:
+                    answer = {"done": len(s["recording"]) == 0,
+                              "balance": s["balance"],
+                              "in_flight": {p: list(x) for p, x in s["in_flight"].items()}}
             else:
                 status, answer = 404, {"error": "not found"}
         self.reply(status, answer)
@@ -175,6 +222,14 @@ class Handler(BaseHTTPRequestHandler):
                 receive(body["from"], body["messages"])
             elif self.path == "/say":
                 say(body["text"])
+            elif self.path == "/transfer":
+                error = transfer(body.get("to"), body.get("amount"))
+                if error:
+                    status, answer = 400, {"error": error}
+            elif self.path == "/snapshot":
+                sid = uuid.uuid4().hex          # a random unique id
+                start_snapshot(sid)
+                answer = {"id": sid}
             else:
                 status, answer = 404, {"error": "not found"}
         self.reply(status, answer)
